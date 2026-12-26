@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "bytes": 2809
+    "bytes": 3446
   },
   {
     "path": "docs/compact-guide-v0.5.1.md",
@@ -36,8 +36,12 @@
     "bytes": 4549
   },
   {
+    "path": "pytest.ini",
+    "bytes": 24
+  },
+  {
     "path": "README.md",
-    "bytes": 8605
+    "bytes": 8715
   },
   {
     "path": "reference/__init__.py",
@@ -45,11 +49,11 @@
   },
   {
     "path": "reference/accountability.py",
-    "bytes": 6611
+    "bytes": 6887
   },
   {
     "path": "reference/boundary.py",
-    "bytes": 7816
+    "bytes": 9788
   },
   {
     "path": "reference/config.example.yaml",
@@ -61,11 +65,11 @@
   },
   {
     "path": "reference/README.md",
-    "bytes": 4878
+    "bytes": 6706
   },
   {
     "path": "reference/vault.py",
-    "bytes": 30518
+    "bytes": 34480
   },
   {
     "path": "requirements.txt",
@@ -81,10 +85,10 @@
   },
   {
     "path": "tests/test_boundary.py",
-    "bytes": 4213
+    "bytes": 7992
   },
   {
     "path": "tests/test_vault.py",
-    "bytes": 15429
+    "bytes": 26465
   }
 ]

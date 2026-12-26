@@ -131,3 +131,93 @@ def test_soft_mode_forwards_but_warns_about_tool_trace():
     event = {"tool_name": "private_open", "result": {"content": "secret"}}
     assert GatewayBoundary(PrivacyMode.SOFT).forward_event(event) == event
     assert notice_for(PrivacyMode.SOFT).tool_trace_visible is True
+
+
+@pytest.mark.parametrize(
+    "name", ["private_reject_inbox", "accountability_review_and_record"]
+)
+def test_server_only_tools_cannot_be_registered(name):
+    with pytest.raises(ValueError):
+        GatewayBoundary("gateway_isolated", public_tool_names={f"mcp__vault__{name}"})
+
+
+def test_public_registration_is_scoped_to_the_complete_name():
+    gateway = GatewayBoundary("gateway_isolated", public_tool_names={"one.weather"})
+    event = {"type": "tool_result", "tool_name": "one.weather", "result": {"temp": 20}}
+    assert gateway.forward_event(event) == event
+    for other in ("two.weather", "weather", "one.weather "):
+        assert gateway.forward_event({**event, "tool_name": other}) is None
+
+
+@pytest.mark.parametrize("invalid", ["weather", [None], [""], [" weather"]])
+def test_ambiguous_public_tool_configuration_is_rejected(invalid):
+    with pytest.raises((ValueError, TypeError)):
+        GatewayBoundary("gateway_isolated", public_tool_names=invalid)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"tool_name": "weather", "function_name": "another_tool"},
+        {"tool_name": "weather", "tool_call": {"function": {"name": "private_open"}}},
+        {"tool_name": "weather", "result": {"private": True}},
+        {"type": "message", "data": {"tool_name": "private_create"}},
+        {"role": "tool", "content": "example"},
+        {"tool_use_id": "id", "content": "example"},
+        {"function_results": [{"name": "weather"}]},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "private_open"}}]},
+        {"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]},
+        {"type": "message", "content": [{"type": "tool_result", "content": "example"}]},
+        {"tool_name": None, "result": {}},
+        {"type": "message", "data": {"visibility": "private"}},
+    ],
+)
+def test_mixed_or_non_normalized_events_are_withheld(event):
+    gateway = GatewayBoundary("gateway_isolated", public_tool_names={"weather"})
+    assert gateway.forward_event(event) is None
+    assert gateway.safe_log_record(event)["arguments_redacted"] is True
+
+
+def test_gateway_keeps_normal_messages_and_public_tool_responses():
+    gateway = GatewayBoundary("gateway_isolated", public_tool_names={"weather"})
+    for event in (
+        {"role": "assistant", "content": [{"type": "text", "text": "fine"}]},
+        {"type": "tool_result", "tool_name": "weather", "result": {"name": "city"}},
+        {"type": "tool_call", "function": {"name": "weather", "arguments": {}}},
+    ):
+        assert gateway.forward_event(event) == event
+
+
+@pytest.mark.parametrize("mode", list(PrivacyMode))
+def test_log_is_a_projection_even_for_public_events(mode):
+    boundary = GatewayBoundary(mode, public_tool_names={"weather"})
+    event = {
+        "event_id": "evt-1",
+        "tool_name": "weather",
+        "status": "success",
+        "arguments": {"location": "LOG_MARKER"},
+        "result": "LOG_MARKER",
+        "error": "LOG_MARKER",
+    }
+    record = boundary.safe_log_record(event)
+    assert record["status"] == "ok"
+    assert record["event_id"] == "evt-1"
+    assert "LOG_MARKER" not in json.dumps(record)
+    assert "weather" not in json.dumps(record)
+
+
+def test_transport_settings_require_boolean_values():
+    with pytest.raises(TypeError):
+        validate_transport_settings(
+            "gateway_isolated",
+            expose_private_tools_to_client=None,
+            stream_private_tool_events=False,
+        )
+
+
+def test_malformed_private_marker_and_circular_event_fail_closed():
+    gateway = GatewayBoundary("gateway_isolated", public_tool_names={"weather"})
+    assert gateway.forward_event({"tool_name": "weather", "private": 1}) is None
+    event = {"type": "message"}
+    event["child"] = event
+    assert gateway.forward_event(event) is None
