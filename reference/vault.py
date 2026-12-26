@@ -3,18 +3,21 @@
 Reference only. It intentionally contains no FTS, vector, recall, profile,
 summary, API authentication, or production key-management integration.
 """
+
 from __future__ import annotations
 
 import base64
 import binascii
 import hashlib
+import heapq
 import hmac
 import json
 import os
 import re
 import sqlite3
 import uuid
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +44,15 @@ REMINDER_STATES = frozenset({"inactive", "pending", "delivered", "dismissed"})
 MAX_TITLE_BYTES = 4 * 1024
 MAX_CONTENT_BYTES = 1024 * 1024
 MAX_LIST_LIMIT = 100
+# Listing or scheduling should never materialize every encrypted body.
+_METADATA_COLUMNS = (
+    "id, entry_token, kind, reminder_mode, reminder_state, review_at, "
+    "last_delivered_at, metadata_tag, created_at, updated_at"
+)
+_TIMESTAMP = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ](?P<time>[0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,][0-9]{1,6})?)?)(?P<zone>Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+)
 _ENTRY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 
 
@@ -101,20 +113,26 @@ def derive_key(material: bytes, salt: bytes) -> bytes:
 def _canonical_utc(value: str, *, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty ISO 8601 timestamp")
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
+    match = _TIMESTAMP.fullmatch(value.strip())
+    if not match:
+        raise ValueError(f"{field} must be an ISO 8601 timestamp with timezone")
+    # Normalize the supported ISO forms consistently on Python 3.10 and up.
+    zone = match["zone"]
+    if zone == "Z":
+        zone = "+00:00"
+    elif len(zone) == 3:
+        zone += ":00"
+    elif len(zone) == 5:
+        zone = zone[:3] + ":" + zone[3:]
+    clock, dot, fraction = match["time"].replace(",", ".").partition(".")
+    if dot:
+        clock += "." + fraction.ljust(6, "0")
     try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise ValueError(f"{field} must be a valid ISO 8601 timestamp") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"{field} must include a timezone")
-    return (
-        parsed.astimezone(timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
+        parsed = datetime.fromisoformat(match["date"] + "T" + clock + zone)
+        utc = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError(f"{field} is outside the valid date range") from None
+    return utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _validated_identifier(value: str, *, field: str) -> str:
@@ -165,27 +183,34 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         self._key: bytes | None = None
         self._metadata_key: bytes | None = None
 
+        material = decode_master_key(master_key)
         self._prepare_path()
         try:
             self.conn = sqlite3.connect(self.path, timeout=5.0)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.execute("PRAGMA busy_timeout=5000")
-            self._init_schema()
-            salt_row = self.conn.execute(
-                "SELECT value FROM vault_meta WHERE key='salt'"
-            ).fetchone()
-            if salt_row is None:
-                raise VaultIntegrityError("vault salt is missing")
-            self._key = derive_key(decode_master_key(master_key), bytes(salt_row[0]))
-            self._metadata_key = hmac.new(
-                self._key,
-                b"ai-private-space-metadata-key-v1",
-                hashlib.sha256,
-            ).digest()
-            self._verify_or_initialize_key_check()
-            self._migrate_metadata_tags()
-            self._secure_database_permissions()
+            # Serialize initialization. Schema changes, ownership checks and
+            # a legacy upgrade must all succeed before any change is committed.
+            with self._write_transaction():
+                new, legacy = self._init_schema()
+                salt_row = self.conn.execute(
+                    "SELECT value FROM vault_meta WHERE key='salt'"
+                ).fetchone()
+                if (
+                    salt_row is None
+                    or not isinstance(salt_row[0], bytes)
+                    or not salt_row[0]
+                ):
+                    raise VaultIntegrityError("vault salt is missing or invalid")
+                self._key = derive_key(material, salt_row[0])
+                self._metadata_key = hmac.new(
+                    self._key,
+                    b"ai-private-space-metadata-key-v1",
+                    hashlib.sha256,
+                ).digest()
+                self._verify_or_initialize_key_check(new=new, legacy=legacy)
+                self._secure_database_permissions()
         except Exception:
             self._close_connection()
             self._key = None
@@ -236,15 +261,41 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         except OSError as exc:
             raise PermissionError("cannot secure the vault database") from exc
 
-    def _init_schema(self) -> None:
+    @contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = self.conn
+        if conn is None:
+            raise VaultError("vault is closed")
+        if conn.in_transaction:
+            raise VaultError("vault already has an active transaction")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def _init_schema(self) -> tuple[bool, bool]:
+        """Return (new database, pre-authentication legacy schema)."""
         if self.conn is None:
             raise VaultError("vault connection is not available")
-        self.conn.executescript(
+        tables = {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+            )
+        }
+        new = not tables
+        if not new and not {"vault_meta", "private_entries"}.issubset(tables):
+            raise VaultIntegrityError("vault schema is incomplete")
+        # executescript() can implicitly commit an existing transaction.
+        self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS vault_meta (
               key TEXT PRIMARY KEY,
               value BLOB NOT NULL
-            );
+            )
+            """
+        )
+        self.conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS private_entries (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               entry_token TEXT NOT NULL UNIQUE,
@@ -265,6 +316,19 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
             str(row["name"])
             for row in self.conn.execute("PRAGMA table_info(private_entries)")
         }
+        required = {
+            "id",
+            "entry_token",
+            "kind",
+            "reminder_mode",
+            "review_at",
+            "nonce",
+            "ciphertext",
+            "created_at",
+            "updated_at",
+        }
+        if not required.issubset(columns):
+            raise VaultIntegrityError("vault entry schema is incomplete")
         migrations = {
             "reminder_state": (
                 "ALTER TABLE private_entries "
@@ -277,6 +341,9 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
                 "ALTER TABLE private_entries ADD COLUMN metadata_tag BLOB"
             ),
         }
+        legacy = not new and "metadata_tag" not in columns
+        if not legacy and not columns.issuperset(migrations):
+            raise VaultIntegrityError("vault reminder schema is incomplete")
         for column, statement in migrations.items():
             if column not in columns:
                 self.conn.execute(statement)
@@ -287,35 +354,28 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
             """
         )
 
-        if self.conn.execute(
-            "SELECT 1 FROM vault_meta WHERE key='salt'"
-        ).fetchone() is None:
-            self.conn.execute(
-                "INSERT INTO vault_meta(key,value) VALUES('salt',?)",
-                (os.urandom(16),),
-            )
-
         identity_hash = hashlib.sha256(
-            f"{self.user_id}\0{self.persona_id}".encode("utf-8")
+            f"{self.user_id}\0{self.persona_id}".encode()
         ).digest()
-        row = self.conn.execute(
-            "SELECT value FROM vault_meta WHERE key='identity_hash'"
-        ).fetchone()
-        if row is None:
-            self.conn.execute(
-                "INSERT INTO vault_meta(key,value) VALUES('identity_hash',?)",
-                (identity_hash,),
+        if new:
+            self.conn.executemany(
+                "INSERT INTO vault_meta(key,value) VALUES(?,?)",
+                [("salt", os.urandom(16)), ("identity_hash", identity_hash)],
             )
-        elif not hmac.compare_digest(bytes(row[0]), identity_hash):
-            raise ValueError("vault belongs to another user/persona")
-        self.conn.commit()
+        else:
+            row = self.conn.execute(
+                "SELECT value FROM vault_meta WHERE key='identity_hash'"
+            ).fetchone()
+            if row is None or not isinstance(row[0], bytes):
+                raise VaultIntegrityError("vault identity is missing or invalid")
+            if not hmac.compare_digest(row[0], identity_hash):
+                raise ValueError("vault belongs to another user/persona")
+        return new, legacy
 
     def _key_check_aad(self) -> bytes:
-        return (
-            f"{SCHEMA}|key-check|{self.user_id}|{self.persona_id}"
-        ).encode("utf-8")
+        return (f"{SCHEMA}|key-check|{self.user_id}|{self.persona_id}").encode()
 
-    def _verify_or_initialize_key_check(self) -> None:
+    def _verify_or_initialize_key_check(self, *, new: bool, legacy: bool) -> None:
         conn = self._require_connection()
         nonce_row = conn.execute(
             "SELECT value FROM vault_meta WHERE key='key_check_nonce'"
@@ -327,28 +387,39 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
             raise VaultIntegrityError("vault key-check metadata is incomplete")
 
         if nonce_row is not None and ciphertext_row is not None:
+            if legacy or not all(
+                isinstance(r[0], bytes) for r in (nonce_row, ciphertext_row)
+            ):
+                raise VaultIntegrityError("vault key-check metadata is inconsistent")
             try:
                 plaintext = AESGCM(self._key).decrypt(
                     bytes(nonce_row[0]),
                     bytes(ciphertext_row[0]),
                     self._key_check_aad(),
                 )
+            except ValueError as exc:
+                raise VaultIntegrityError("invalid key-check record") from exc
             except InvalidTag as exc:
                 raise VaultKeyError("wrong master key or modified vault") from exc
             if not hmac.compare_digest(plaintext, KEY_CHECK_PLAINTEXT):
                 raise VaultKeyError("wrong master key or modified vault")
             return
 
-        first_entry = conn.execute(
-            "SELECT * FROM private_entries ORDER BY id LIMIT 1"
-        ).fetchone()
-        if first_entry is not None:
+        if not new:
+            if not legacy:
+                raise VaultIntegrityError("vault key-check metadata is missing")
+            first_entry = conn.execute(
+                "SELECT * FROM private_entries ORDER BY id LIMIT 1"
+            ).fetchone()
+            if first_entry is None:
+                raise VaultIntegrityError("empty legacy vault has no key proof")
             try:
                 self._decrypt_row_raw(first_entry)
-            except (InvalidTag, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (InvalidTag, ValueError, TypeError) as exc:
                 raise VaultKeyError(
                     "cannot authenticate a legacy vault with this master key"
                 ) from exc
+            self._migrate_metadata_tags(first_entry)
 
         nonce = os.urandom(12)
         ciphertext = AESGCM(self._key).encrypt(
@@ -356,20 +427,13 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
             KEY_CHECK_PLAINTEXT,
             self._key_check_aad(),
         )
-        with conn:
-            conn.execute(
-                "INSERT INTO vault_meta(key,value) VALUES('key_check_nonce',?)",
-                (nonce,),
-            )
-            conn.execute(
-                "INSERT INTO vault_meta(key,value) VALUES('key_check_ciphertext',?)",
-                (ciphertext,),
-            )
+        conn.executemany(
+            "INSERT INTO vault_meta(key,value) VALUES(?,?)",
+            [("key_check_nonce", nonce), ("key_check_ciphertext", ciphertext)],
+        )
 
     def _aad(self, token: str, kind: str) -> bytes:
-        return (
-            f"{SCHEMA}|{self.user_id}|{self.persona_id}|{token}|{kind}"
-        ).encode("utf-8")
+        return (f"{SCHEMA}|{self.user_id}|{self.persona_id}|{token}|{kind}").encode()
 
     def _metadata_payload(self, values: dict[str, Any]) -> bytes:
         payload = {
@@ -407,68 +471,78 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         if row["reminder_state"] not in REMINDER_STATES:
             raise VaultIntegrityError("entry reminder state is invalid")
         stored = row["metadata_tag"]
-        if stored is None:
-            raise VaultIntegrityError("entry metadata authentication is missing")
-        expected = self._metadata_tag_for(dict(row))
-        if not hmac.compare_digest(bytes(stored), expected):
+        if not isinstance(stored, bytes):
+            raise VaultIntegrityError(
+                "entry metadata authentication is missing or invalid"
+            )
+        try:
+            expected = self._metadata_tag_for(dict(row))
+        except (TypeError, ValueError):
+            raise VaultIntegrityError("invalid entry metadata") from None
+        if not hmac.compare_digest(stored, expected):
             raise VaultIntegrityError("entry metadata authentication failed")
 
-    def _migrate_metadata_tags(self) -> None:
+    def _migrate_metadata_tags(self, first_entry: sqlite3.Row) -> None:
+        """Upgrade a verified legacy schema inside the opening transaction."""
         conn = self._require_connection()
-        rows = conn.execute(
-            "SELECT * FROM private_entries WHERE metadata_tag IS NULL"
-        ).fetchall()
-        if not rows:
-            return
-        with conn:
-            for row in rows:
-                values = dict(row)
-                if values["kind"] not in KINDS:
-                    raise VaultIntegrityError("legacy entry kind is invalid")
-                if values["reminder_mode"] not in REMINDERS:
-                    raise VaultIntegrityError("legacy reminder mode is invalid")
-                if values["reminder_mode"] == "never":
-                    values["reminder_state"] = "inactive"
-                    values["review_at"] = None
-                elif values["reminder_mode"] == "date":
-                    if values["review_at"] is None:
-                        raise VaultIntegrityError(
-                            "legacy date reminder has no review_at"
-                        )
+        # Page by primary key so updates never alter an active scan. The first
+        # entry was already authenticated as proof of ownership of this key.
+        row = first_entry
+        while row is not None:
+            values = dict(row)
+            if (
+                values["kind"] not in KINDS
+                or values["reminder_mode"] not in REMINDERS
+                or values["reminder_state"] not in REMINDER_STATES
+            ):
+                raise VaultIntegrityError("invalid legacy entry metadata")
+            try:
+                if row is not first_entry:
+                    self._decrypt_row_raw(row)
+                if values["reminder_mode"] == "date":
                     values["review_at"] = _canonical_utc(
-                        str(values["review_at"]),
-                        field="legacy review_at",
+                        values["review_at"], field="review_at"
                     )
-                    values["reminder_state"] = "pending"
                 else:
                     values["review_at"] = None
-                    values["reminder_state"] = "pending"
-                values["last_delivered_at"] = None
-                tag = self._metadata_tag_for(values)
-                conn.execute(
-                    """
-                    UPDATE private_entries
-                    SET reminder_state=?,review_at=?,last_delivered_at=NULL,metadata_tag=?
-                    WHERE id=?
-                    """,
-                    (
-                        values["reminder_state"],
-                        values["review_at"],
-                        tag,
-                        int(row["id"]),
-                    ),
-                )
+                if values["reminder_mode"] == "never":
+                    values["reminder_state"] = "inactive"
+                if values["last_delivered_at"] is not None:
+                    values["last_delivered_at"] = _canonical_utc(
+                        values["last_delivered_at"], field="last_delivered_at"
+                    )
+            except (InvalidTag, ValueError, TypeError) as exc:
+                raise VaultIntegrityError("invalid legacy entry") from exc
+            conn.execute(
+                """
+                UPDATE private_entries
+                SET reminder_state=?,review_at=?,last_delivered_at=?,metadata_tag=?
+                WHERE id=?
+                """,
+                (
+                    values["reminder_state"],
+                    values["review_at"],
+                    values["last_delivered_at"],
+                    self._metadata_tag_for(values),
+                    row["id"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM private_entries WHERE id > ? ORDER BY id LIMIT 1",
+                (row["id"],),
+            ).fetchone()
 
     def _validated_token(self, entry_id: str) -> str:
         if not isinstance(entry_id, str) or not _ENTRY_TOKEN.fullmatch(entry_id):
             raise ValueError("entry id must be an opaque 32-character token")
         return entry_id
 
-    def _row_for(self, entry_id: str) -> sqlite3.Row:
+    def _row_for(self, entry_id: str, *, with_body: bool = False) -> sqlite3.Row:
         conn = self._require_connection()
         token = self._validated_token(entry_id)
+        columns = _METADATA_COLUMNS + (", nonce, ciphertext" if with_body else "")
         row = conn.execute(
-            "SELECT * FROM private_entries WHERE entry_token=?",
+            f"SELECT {columns} FROM private_entries WHERE entry_token=?",
             (token,),
         ).fetchone()
         if row is None:
@@ -479,9 +553,13 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
     def _decrypt_row_raw(self, row: sqlite3.Row) -> dict[str, Any]:
         if self._key is None:
             raise VaultError("vault is closed")
+        if not isinstance(row["nonce"], bytes) or not isinstance(
+            row["ciphertext"], bytes
+        ):
+            raise VaultIntegrityError("invalid stored entry")
         plaintext = AESGCM(self._key).decrypt(
-            bytes(row["nonce"]),
-            bytes(row["ciphertext"]),
+            row["nonce"],
+            row["ciphertext"],
             self._aad(str(row["entry_token"]), str(row["kind"])),
         )
         data = json.loads(plaintext.decode("utf-8"))
@@ -548,14 +626,15 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
                 content=content,
                 kind=kind,
             )
-        except Exception as exc:
-            raise AccountabilityReviewError("accountability guard failed") from exc
-        return receipt_payload(
-            validate_receipt(
-                receipt,
-                expected_correlation_id=correlation_id,
+        except Exception:  # noqa: BLE001, S110
+            # Raise outside the handler so provider details are not chained
+            # into tracebacks or retained as an exception context.
+            pass
+        else:
+            return receipt_payload(
+                validate_receipt(receipt, expected_correlation_id=correlation_id)
             )
-        )
+        raise AccountabilityReviewError("accountability guard failed")
 
     def _make_envelope(
         self,
@@ -563,6 +642,8 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         *,
         include_private_metadata: bool,
     ) -> dict[str, Any]:
+        if not isinstance(include_private_metadata, bool):
+            raise TypeError("include_private_metadata must be a boolean")
         envelope: dict[str, Any] = {
             "id": str(row["entry_token"]),
             "sealed": True,
@@ -600,9 +681,9 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
             maximum_bytes=MAX_CONTENT_BYTES,
         )
         if kind not in KINDS:
-            raise ValueError(f"unsupported kind: {kind}")
+            raise ValueError("unsupported kind")
         if reminder_mode not in REMINDERS:
-            raise ValueError(f"unsupported reminder mode: {reminder_mode}")
+            raise ValueError("unsupported reminder mode")
         if reminder_mode == "date":
             if review_at is None:
                 raise ValueError("review_at is required for date reminders")
@@ -691,7 +772,7 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         if limit == 0:
             return []
         rows = conn.execute(
-            "SELECT * FROM private_entries ORDER BY id DESC LIMIT ?",
+            f"SELECT {_METADATA_COLUMNS} FROM private_entries ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         envelopes = []
@@ -705,24 +786,25 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
             )
         return envelopes
 
-    def _due_rows(self, instant: str) -> list[sqlite3.Row]:
+    def _due_rows(self, instant: str, limit: int) -> list[sqlite3.Row]:
         conn = self._require_connection()
-        rows = conn.execute("SELECT * FROM private_entries ORDER BY id").fetchall()
-        due: list[sqlite3.Row] = []
-        for row in rows:
-            self._verify_metadata(row)
-            if row["reminder_state"] != "pending":
-                continue
-            if row["reminder_mode"] == "review":
-                due.append(row)
-            elif (
-                row["reminder_mode"] == "date"
-                and row["review_at"] is not None
-                and str(row["review_at"]) <= instant
-            ):
-                due.append(row)
-        due.sort(key=lambda row: (str(row["review_at"] or ""), int(row["id"])))
-        return due
+
+        def pending() -> Iterator[sqlite3.Row]:
+            for row in conn.execute(f"SELECT {_METADATA_COLUMNS} FROM private_entries"):
+                # Check even excluded rows, including those beyond the limit.
+                self._verify_metadata(row)
+                if row["reminder_state"] != "pending":
+                    continue
+                if row["reminder_mode"] == "review" or (
+                    row["reminder_mode"] == "date"
+                    and row["review_at"] is not None
+                    and row["review_at"] <= instant
+                ):
+                    yield row
+
+        return heapq.nsmallest(
+            limit, pending(), key=lambda row: (row["review_at"] or "", row["id"])
+        )
 
     def list_due(
         self,
@@ -734,13 +816,11 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         if limit == 0:
             return []
         canonical_instant = (
-            now_iso()
-            if instant is None
-            else _canonical_utc(instant, field="instant")
+            now_iso() if instant is None else _canonical_utc(instant, field="instant")
         )
         return [
             {**self._make_envelope(row, include_private_metadata=False), "due": True}
-            for row in self._due_rows(canonical_instant)[:limit]
+            for row in self._due_rows(canonical_instant, limit)
         ]
 
     def claim_due(
@@ -755,14 +835,11 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
         if limit == 0:
             return []
         canonical_instant = (
-            now_iso()
-            if instant is None
-            else _canonical_utc(instant, field="instant")
+            now_iso() if instant is None else _canonical_utc(instant, field="instant")
         )
-        now = now_iso()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            due_rows = self._due_rows(canonical_instant)[:limit]
+        with self._write_transaction():
+            now = now_iso()
+            due_rows = self._due_rows(canonical_instant, limit)
             claimed: list[dict[str, Any]] = []
             for row in due_rows:
                 values = dict(row)
@@ -787,62 +864,48 @@ class PrivateVault(AbstractContextManager["PrivateVault"]):
                         "due": True,
                     }
                 )
-            conn.commit()
-            return claimed
-        except Exception:
-            conn.rollback()
-            raise
+        return claimed
 
     def snooze_reminder(self, entry_id: str, *, review_at: str) -> None:
-        conn = self._require_connection()
-        row = self._row_for(entry_id)
-        canonical_review_at = _canonical_utc(review_at, field="review_at")
-        now = now_iso()
-        values = dict(row)
-        values.update(
-            {
-                "reminder_mode": "date",
-                "reminder_state": "pending",
-                "review_at": canonical_review_at,
-                "last_delivered_at": None,
-                "updated_at": now,
-            }
+        self._update_reminder(
+            entry_id, review_at=_canonical_utc(review_at, field="review_at")
         )
-        tag = self._metadata_tag_for(values)
-        with conn:
-            conn.execute(
-                """
-                UPDATE private_entries
-                SET reminder_mode='date',reminder_state='pending',review_at=?,
-                    last_delivered_at=NULL,updated_at=?,metadata_tag=?
-                WHERE entry_token=?
-                """,
-                (canonical_review_at, now, tag, entry_id),
-            )
 
     def dismiss_reminder(self, entry_id: str) -> None:
-        conn = self._require_connection()
-        row = self._row_for(entry_id)
-        now = now_iso()
-        values = dict(row)
-        values["reminder_state"] = "dismissed"
-        values["updated_at"] = now
-        tag = self._metadata_tag_for(values)
-        with conn:
+        self._update_reminder(entry_id, review_at=None)
+
+    def _update_reminder(self, entry_id: str, *, review_at: str | None) -> None:
+        # The read and update must observe the same reminder state, including
+        # when another worker claims or snoozes the reminder at the same time.
+        with self._write_transaction() as conn:
+            values = dict(self._row_for(entry_id))
+            values["updated_at"] = now_iso()
+            if review_at is None:
+                values["reminder_state"] = "dismissed"
+            else:
+                values.update(
+                    reminder_mode="date",
+                    reminder_state="pending",
+                    review_at=review_at,
+                    last_delivered_at=None,
+                )
+            values["metadata_tag"] = self._metadata_tag_for(values)
             conn.execute(
                 """
                 UPDATE private_entries
-                SET reminder_state='dismissed',updated_at=?,metadata_tag=?
-                WHERE entry_token=?
+                SET reminder_mode=:reminder_mode, reminder_state=:reminder_state,
+                    review_at=:review_at, last_delivered_at=:last_delivered_at,
+                    updated_at=:updated_at, metadata_tag=:metadata_tag
+                WHERE entry_token=:entry_token
                 """,
-                (now, tag, entry_id),
+                values,
             )
 
     def open(self, entry_id: str) -> dict[str, Any]:
-        row = self._row_for(entry_id)
+        row = self._row_for(entry_id, with_body=True)
         try:
             data = self._decrypt_row_raw(row)
-        except (InvalidTag, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (InvalidTag, ValueError, TypeError) as exc:
             raise VaultIntegrityError("entry authentication failed") from exc
         return {
             **self._make_envelope(row, include_private_metadata=True),

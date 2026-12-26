@@ -57,6 +57,7 @@ PROHIBITED_CLASSES = frozenset(
     }
 )
 
+_CLASSIFICATIONS = frozenset(member.value for member in AccountabilityClass)
 MAX_ORDINARY_RECORD_REF_BYTES = 1024
 _CORRELATION_ID = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -123,17 +124,21 @@ def validate_receipt(
         raise AccountabilityReviewError(
             "accountability guard must return AccountabilityReceipt"
         )
-    if not _CORRELATION_ID.fullmatch(expected_correlation_id):
+    if not isinstance(expected_correlation_id, str) or not _CORRELATION_ID.fullmatch(
+        expected_correlation_id
+    ):
         raise AccountabilityReviewError("invalid expected correlation id")
     if receipt.correlation_id != expected_correlation_id:
         raise AccountabilityReviewError("accountability receipt correlation mismatch")
 
-    try:
-        classification = AccountabilityClass(receipt.classification)
-    except (TypeError, ValueError) as exc:
+    if (
+        not isinstance(receipt.classification, str)
+        or receipt.classification not in _CLASSIFICATIONS
+    ):
         raise AccountabilityReviewError(
             "accountability receipt has an unknown classification"
-        ) from exc
+        )
+    classification = AccountabilityClass(receipt.classification)
 
     if classification in PROHIBITED_CLASSES:
         raise ProhibitedPrivateContentError(
@@ -147,6 +152,7 @@ def validate_receipt(
         ordinary_record_ref = ordinary_record_ref.strip()
         if (
             not ordinary_record_ref
+            or any(0xD800 <= ord(c) <= 0xDFFF for c in ordinary_record_ref)
             or len(ordinary_record_ref.encode("utf-8")) > MAX_ORDINARY_RECORD_REF_BYTES
             or any(character.isspace() for character in ordinary_record_ref)
             or any(

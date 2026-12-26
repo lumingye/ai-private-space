@@ -12,7 +12,7 @@
 
 - 一份自包含的 [v0.6.1 完整设计、威胁模型与实现指南](docs/complete-guide-v0.6.1.md)；
 - 一套框架无关的 Python 最小参考实现；
-- 39 项自动化测试，覆盖加密、身份绑定、责任锚点、提醒和 gateway 边界；
+- 86 项自动化测试，覆盖身份绑定、责任回执、旧库迁移、并发提醒、工具事件和日志等。
 - 安全披露、责任使用、项目来源与非商业许可说明。
 
 这里的代码是**可运行的架构参考**，不是已经接好账号、模型、前端和生产密钥系统的完整服务，也不能直接部署后就宣称可以承载真实秘密。
@@ -82,9 +82,9 @@ v0.6.1 已合并并取代以下历史文档；旧文件继续保留，便于追�
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python -m reference.demo
-pytest -q
+python -m pytest -q
 ```
 
 演示数据写入临时目录，不包含真实域名、密钥、用户信息或私人内容。
@@ -100,6 +100,7 @@ ai-private-space/
 ├─ LICENSE.md
 ├─ NOTICE.md
 ├─ MANIFEST.json
+├─ pytest.ini
 ├─ requirements.txt
 ├─ docs/
 │  ├─ complete-guide-v0.6.md
@@ -121,7 +122,7 @@ ai-private-space/
 
 ## 项目状态
 
-v0.6.1 是当前主设计文档；参考代码用于演示最容易被遗漏的安全边界，并已通过 39 项自动化测试。
+当前设计文档为 v0.6.1。参考实现的近期改动见 [更新记录](CHANGELOG.md)。已有接入请先核对[公开工具全名与旧库迁移条件](reference/README.md)。
 
 项目仍处于“设计规范 + 参考实现”阶段，而非生产服务。实际隐私强度最终取决于部署者的认证、gateway、前端传输、日志、密钥持有者、模型供应商、备份删除和运行环境。
 
